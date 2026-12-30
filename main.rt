@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT
+#![dialect(Rust)]
+use std::io::{self, Read, Write};
+
+fn emit(out: &mut Vec<u8>, word: u32) {
+    out.extend_from_slice(&word.to_le_bytes());
+}
+
+// Little-endian u32 stream. Each record starts with mode and two word
+// counts. Buffer output so a bad record cannot return a partial batch.
+fn evaluate(data: &[u32], out: &mut Vec<u8>) -> bool {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if data.len() - pos < 3 { return false; }
+        let op = data[pos];
+        let n = data[pos + 1] as usize;
+        let m = data[pos + 2] as usize;
+        pos += 3;
+        if n + m > data.len() - pos { return false; }
+        let a = &data[pos..pos + n];
+        let b = &data[pos + n..pos + n + m];
+        pos += n + m;
+        if op == 4 {
+            if m != 0 || n > 1000000 || !rain::run(a, out) { return false; }
+        } else { return false; }
+    }
+    true
+}
+
+fn main() {
+    let mut bytes = Vec::new();
+    io::stdin().take(16777217u64).read_to_end(&mut bytes).unwrap();
+    if bytes.len() > 16777216 || bytes.len() % 4 != 0 { std::process::exit(2); }
+    let mut data = Vec::with_capacity(bytes.len() / 4);
+    for x in bytes.chunks_exact(4) {
+        data.push(u32::from_le_bytes([x[0], x[1], x[2], x[3]]));
+    }
+    let mut out = Vec::new();
+    if !evaluate(&data, &mut out) { std::process::exit(2); }
+    io::stdout().write_all(&out).unwrap();
+}
+
+mod reversal {
+    #![dialect(Rattle)]
+
+    // A strict peak or trough in the sequence of distinct runs. Comparing
+    // the levels directly avoids multiplying signed differences.
+    #[total]
+    pub fn turn(before: u32, middle: u32, after: u32) -> bool
+        ensures { before < middle → after < middle → result ≡ true }
+        ensures { middle < before → middle < after → result ≡ true }
+        ensures { before ≤ middle → middle ≤ after → result ≡ false }
+        ensures { after ≤ middle → middle ≤ before → result ≡ false }
+    {
+        if before < middle { after < middle }
+        else if middle < before { middle < after }
+        else { false }
+    }
+
+    // A tie closes the older excursion.
+    #[total]
+    pub fn closes(older: u32, newer: u32) -> bool
+        ensures { older ≤ newer → result ≡ true }
+        ensures { newer < older → result ≡ false }
+    {
+        older <= newer
+    }
+}
+
+mod rain {
+    #![dialect(Rust)]
+    use crate::{emit, reversal};
+
+    fn record(out: &mut Vec<u8>, i: usize, j: usize, halves: u32) {
+        emit(out, i as u32);
+        emit(out, j as u32);
+        emit(out, halves);
+    }
+
+    // Keep the new point outside the stack until all closures it triggers
+    // have been emitted. Only a closure touching the first point is a half.
+    fn visit(a: &[u32], stack: &mut Vec<usize>, k: usize, out: &mut Vec<u8>) {
+        while stack.len() >= 2 {
+            let end = stack.len();
+            let i = stack[end - 2];
+            let j = stack[end - 1];
+            if !reversal::closes(a[i].abs_diff(a[j]), a[j].abs_diff(a[k])) {
+                break;
+            }
+            if end == 2 {
+                record(out, i, j, 1);
+                stack[0] = j;
+                stack.truncate(1);
+            } else {
+                record(out, i, j, 2);
+                stack.truncate(end - 2);
+            }
+        }
+        stack.push(k);
+    }
+
+    pub fn run(a: &[u32], out: &mut Vec<u8>) -> bool {
+        if a.len() > 1000000 { return false; }
+        for &v in a { if v > 2000000000 { return false; } }
+        // In rainflow 3.3.0 two samples already form one half cycle.
+        if a.len() < 2 { return true; }
+        let mut stack = vec![0usize];
+        let mut before = a[0];
+        for k in 1..a.len() - 1 {
+            // Use the last sample of an interior plateau as its index.
+            if a[k] != a[k + 1] {
+                if reversal::turn(before, a[k], a[k + 1]) {
+                    visit(a, &mut stack, k, out);
+                }
+                before = a[k];
+            }
+        }
+        visit(a, &mut stack, a.len() - 1, out);
+        for k in 1..stack.len() {
+            record(out, stack[k - 1], stack[k], 1);
+        }
+        true
+    }
+}
+
